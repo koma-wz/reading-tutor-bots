@@ -451,13 +451,24 @@ def append_review_log(meta: dict[str, Any], entry: dict[str, Any]) -> None:
         fh.write("\n".join(lines))
 
 
-def maybe_complete(meta: dict[str, Any]) -> bool:
+def maybe_complete(meta: dict[str, Any], today: date) -> bool:
     completed = set(meta.get("completed_stages") or [])
-    if "30" in completed or set(STAGES) <= completed:
+    missing = [stage for stage in STAGES if stage not in completed]
+    if (meta.get("remedial") or {}).get("active"):
+        return False
+    if not missing:
         meta["status"] = "completed"
         meta["current_stage"] = "completed"
         meta["next_review_date"] = None
         return True
+    # 正规节奏已走完，且没有回炉任务时，补排仍未通过的阶段。
+    if "30" in completed and not meta.get("next_review_date"):
+        stage = missing[0]
+        due = (today + timedelta(days=1)).isoformat()
+        meta.setdefault("schedule", {})[stage] = due
+        meta["status"] = "reviewing"
+        meta["current_stage"] = stage
+        meta["next_review_date"] = due
     return False
 
 
@@ -507,9 +518,6 @@ def cmd_record_review(args: argparse.Namespace) -> None:
                 "weak_items": [],
                 "origin_stage": None,
             }
-            book_completed = maybe_complete(meta)
-            next_review_date = meta.get("next_review_date")
-            next_stg = meta.get("current_stage")
         else:
             merged = merge_weak(meta.get("weak_items"), weak)
             meta["weak_items"] = merged
@@ -526,23 +534,22 @@ def cmd_record_review(args: argparse.Namespace) -> None:
             if stage not in completed:
                 completed.append(stage)
                 meta["completed_stages"] = completed
-            meta["weak_items"] = []
-            meta["remedial"] = {
-                "active": False,
-                "due": None,
-                "weak_items": [],
-                "origin_stage": None,
-            }
-            # 若这次考的就是当前预约阶段，推进到下一间隔
-            if meta.get("current_stage") == stage or meta.get("current_stage") in {None, stage}:
-                nxt = next_stage(stage)
+            # 其他阶段通过不能代替当前待回炉阶段。
+            pending = meta.get("remedial") or {}
+            if not pending.get("active") or pending.get("origin_stage") == stage:
+                meta["weak_items"] = []
+                meta["remedial"] = {
+                    "active": False,
+                    "due": None,
+                    "weak_items": [],
+                    "origin_stage": None,
+                }
+            if meta.get("current_stage") in {None, stage}:
+                # 第 30 天通过后由完成检查决定结项或补排。
+                nxt = None if "30" in completed else next_stage(stage)
                 if nxt is None:
-                    book_completed = True
-                    meta["status"] = "completed"
-                    meta["current_stage"] = "completed"
                     meta["next_review_date"] = None
-                    next_stg = "completed"
-                    next_review_date = None
+                    meta["status"] = "reviewing"
                 else:
                     sched = meta.setdefault("schedule", compute_schedule(parse_date(meta["studied_on"]) or today))
                     nxt_date = ensure_future_date(parse_date(sched.get(nxt)), today, STAGE_DAYS[nxt])
@@ -565,7 +572,6 @@ def cmd_record_review(args: argparse.Namespace) -> None:
                 # 补考已错过的较早阶段：只记通过，不改下一预约
                 next_stg = meta.get("current_stage")
                 next_review_date = meta.get("next_review_date")
-            book_completed = maybe_complete(meta) or book_completed
         else:
             merged = merge_weak(meta.get("weak_items"), weak)
             meta["weak_items"] = merged
@@ -605,6 +611,11 @@ def cmd_record_review(args: argparse.Namespace) -> None:
                 next_review_date = meta.get("next_review_date")
             meta["status"] = "reviewing"
 
+    if passed:
+        book_completed = maybe_complete(meta, today)
+        next_stg = meta.get("current_stage")
+        next_review_date = meta.get("next_review_date")
+    pending = meta.get("remedial") or {}
     entry = {
         "date": today.isoformat(),
         "recorded_at": now_iso(),
@@ -614,7 +625,7 @@ def cmd_record_review(args: argparse.Namespace) -> None:
         "passed": passed,
         "weak_items": weak if not passed else [],
         "notes": notes,
-        "remedial_due": (meta.get("remedial") or {}).get("due") if not passed else None,
+        "remedial_due": pending.get("due") if pending.get("active") else None,
         "next_stage": next_stg,
         "next_review_date": next_review_date,
         "book_completed": book_completed,
@@ -633,8 +644,12 @@ def cmd_record_review(args: argparse.Namespace) -> None:
             print("原节奏已走到第 30 天，未通过则只安排回炉，不再预约新的正规间隔。")
     elif book_completed:
         print("全部 1/3/7/30 天间隔已完成。")
-    elif next_review_date:
-        print(f"下次复习：{next_review_date}  {stage_label(next_stg)}")
+    else:
+        if next_review_date:
+            print(f"下次复习：{next_review_date}  {stage_label(next_stg)}")
+        if pending.get("active"):
+            weak_text = "、".join(pending.get("weak_items") or []) or "无"
+            print(f"仍待回炉：{pending.get('due')}  薄弱：{weak_text}")
 
 
 def shift_date(value: date | None, today: date, days: int) -> date | None:
